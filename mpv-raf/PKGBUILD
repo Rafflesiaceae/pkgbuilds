@@ -8,7 +8,7 @@ conflicts=('mpv')
 provides=('mpv' 'libmpv.so')
 epoch=1
 pkgver=0.42.0
-pkgrel=1
+pkgrel=2
 pkgdesc='a free, open source, and cross-platform media player'
 arch=('x86_64')
 license=('GPL-2.0-or-later AND LGPL-2.1-or-later')
@@ -19,7 +19,7 @@ depends=('alsa-lib' 'desktop-file-utils' 'ffmpeg' 'glibc' 'hicolor-icon-theme'
          'libglvnd' 'libjpeg-turbo' 'libplacebo>=7.387.0' 'libpulse' 'libsixel' 'libva'
          'libvdpau' 'libx11' 'libxext' 'libxkbcommon' 'libxpresent' 'libxrandr'
          'libxss' 'libxv' 'luajit' 'mesa' 'mujs' 'libpipewire' 'rubberband' 'sdl2'
-         'openal' 'uchardet' 'vapoursynth' 'vulkan-icd-loader' 'wayland' 'zlib')
+         'openal' 'sndio' 'uchardet' 'vapoursynth' 'vulkan-icd-loader' 'wayland' 'zlib')
 makedepends=('git' 'meson' 'python-docutils' 'ladspa' 'wayland-protocols'
              'ffnvcodec-headers' 'vulkan-headers')
 optdepends=('yt-dlp: for video-sharing websites playback')
@@ -75,7 +75,8 @@ package() {
             'libavformat.so' 'libavutil.so' 'libdisplay-info.so' 'libswresample.so' 'libswscale.so'
             'libjack.so' 'liblcms2.so' 'libarchive.so' 'libass.so' 'libbluray.so'
             'libjpeg.so' 'libplacebo.so' 'libpulse.so' 'libva.so' 'libva-drm.so'
-            'libva-wayland.so' 'libva-x11.so' 'libxkbcommon.so' 'librubberband.so')
+            'libva-wayland.so' 'libva-x11.so' 'libxkbcommon.so' 'librubberband.so'
+            'libsndio.so')
 
   meson install -C build --destdir "${pkgdir}"
 
