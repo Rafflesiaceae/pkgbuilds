@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -10,9 +11,11 @@ import platform
 import queue
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -20,7 +23,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Callable, Iterable, Sequence
+from typing import IO, Callable, Iterable, Iterator, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -232,8 +235,81 @@ def nested_sudo_environment(
     return env
 
 
+@contextlib.contextmanager
+def sudo_prompt_server(board: "StatusBoard") -> Iterator[str]:
+    """Suspend the status board while a nested sudo asks for a password.
+
+    Yields the path of a Unix socket. The spinner stays suspended for as long
+    as a sudo wrapper is connected to it, so a wrapper that dies releases it.
+    """
+    with tempfile.TemporaryDirectory(prefix="install-py-") as directory:
+        path = os.path.join(directory, "sudo-prompt")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            server.listen()
+
+            def serve() -> None:
+                while True:
+                    try:
+                        client, _ = server.accept()
+                    except OSError:
+                        # The socket was shut down: the command has finished.
+                        return
+                    with client:
+                        board.suspend()
+                        try:
+                            # Confirm only once the terminal is free, then
+                            # wait for the wrapper to hang up.
+                            client.sendall(b"1")
+                            client.recv(1)
+                        except OSError:
+                            pass
+                        finally:
+                            board.resume()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            try:
+                yield path
+            finally:
+                # Closing alone would not wake up a blocked accept().
+                server.shutdown(socket.SHUT_RDWR)
+                thread.join()
+
+
+def authenticate_nested_sudo(real_sudo: str, prompt_socket: str) -> int:
+    """Validate sudo credentials, prompting only while the spinner is paused."""
+    cached = subprocess.run(
+        [real_sudo, "-n", "-v"], capture_output=True, check=False
+    )
+    if cached.returncode == 0:
+        return 0
+    with socket.socket(socket.AF_UNIX) as client:
+        client.connect(prompt_socket)
+        client.recv(1)
+        # stderr is captured by install.py, so show errors such as a rejected
+        # password on the terminal, next to the prompt itself.
+        with open("/dev/tty", "w") as terminal:
+            return subprocess.run(
+                [real_sudo, "-v"], stderr=terminal, check=False
+            ).returncode
+
+
 def run_sudo_wrapper(args: Sequence[str]) -> None:
-    """Notify at the actual nested sudo invocation, then replace this process."""
+    """Prepare a nested sudo invocation, then replace this process with it."""
+    real_sudo = os.environ.get("INSTALL_PY_REAL_SUDO", "/usr/bin/sudo")
+    prompt_socket = os.environ.get("INSTALL_PY_SUDO_PROMPT_SOCKET")
+    # Revoking credentials and non-interactive calls must never prompt.
+    never_prompts = list(args) == ["-k"] or args[:1] in (["-K"], ["-n"])
+    if prompt_socket and not never_prompts:
+        # makepkg runs `sudo -k pacman ...`, which ignores cached credentials
+        # and would always prompt again, hidden behind the spinner.
+        if args and args[0] == "-k":
+            args = args[1:]
+        returncode = authenticate_nested_sudo(real_sudo, prompt_socket)
+        if returncode != 0:
+            sys.exit(returncode)
+
     try:
         started_at = float(os.environ["INSTALL_PY_STARTED_AT"])
     except (KeyError, ValueError):
@@ -243,7 +319,6 @@ def run_sudo_wrapper(args: Sequence[str]) -> None:
         context = os.environ.get("INSTALL_PY_SUDO_CONTEXT", "Package operation")
         _send_sudo_notification(context)
 
-    real_sudo = os.environ.get("INSTALL_PY_REAL_SUDO", "/usr/bin/sudo")
     os.execv(real_sudo, [real_sudo, *args])
 
 
@@ -782,7 +857,8 @@ class Task:
         self.status_label = "waiting for package-manager lock..."
         with PACMAN_LOCK:
             self.status_label = f"running: {' '.join(str(a) for a in args)}"
-            if sys.stdin.isatty():
+            interactive = sys.stdin.isatty()
+            if interactive:
                 # A non-interactive probe avoids disturbing an already valid
                 # sudo timestamp. When it fails, run the real validation with
                 # the terminal attached while the spinner is suspended so any
@@ -797,16 +873,21 @@ class Task:
                         self.board.resume()
                     if auth.returncode != 0:
                         return auth
-            # makepkg deliberately invokes `sudo -k`, so pre-authentication
-            # cannot reveal or prevent its later password prompt. Put a small
-            # wrapper first in PATH to notify when that sudo actually starts.
+            # Put a small wrapper first in PATH that handles nested sudo calls.
             command_env = nested_sudo_environment(self.label, extra_env)
-            return self.run(
-                args,
-                cwd=cwd,
-                extra_env=command_env,
-                parsed_output=parsed_output,
-            )
+            with (
+                sudo_prompt_server(self.board)
+                if interactive
+                else contextlib.nullcontext()
+            ) as prompt_socket:
+                if prompt_socket:
+                    command_env["INSTALL_PY_SUDO_PROMPT_SOCKET"] = prompt_socket
+                return self.run(
+                    args,
+                    cwd=cwd,
+                    extra_env=command_env,
+                    parsed_output=parsed_output,
+                )
 
     def queue(
         self,

@@ -214,6 +214,7 @@ class InteractiveSudoTest(unittest.TestCase):
         notify.assert_not_called()
         command_env = command.call_args_list[-1].kwargs["extra_env"]
         self.assertEqual(command_env["INSTALL_PY_SUDO_CONTEXT"], "LOCAL: example")
+        self.assertIn("INSTALL_PY_SUDO_PROMPT_SOCKET", command_env)
         self.assertEqual(
             command_env["PATH"].split(os.pathsep)[0],
             str(install.SUDO_WRAPPER.parent),
@@ -259,6 +260,70 @@ class InteractiveSudoTest(unittest.TestCase):
             "/usr/bin/sudo",
             ["/usr/bin/sudo", "-k", "true"],
         )
+
+    def run_wrapper(
+        self, args: list[str], prompt_socket: str | None, *returncodes: int
+    ) -> tuple[list[list[str]], list[str]]:
+        """Return the sudo validations and the finally executed command."""
+        wrapper_env = {"INSTALL_PY_REAL_SUDO": "/usr/bin/sudo"}
+        if prompt_socket:
+            wrapper_env["INSTALL_PY_SUDO_PROMPT_SOCKET"] = prompt_socket
+        results = [subprocess.CompletedProcess([], code) for code in returncodes]
+        with (
+            patch.dict(os.environ, wrapper_env, clear=True),
+            patch.object(install.subprocess, "run", side_effect=results) as run,
+            patch.object(install, "open", return_value=io.StringIO(), create=True),
+            patch.object(
+                install.os, "execv", side_effect=RuntimeError("exec")
+            ) as execv,
+            self.assertRaisesRegex(RuntimeError, "exec"),
+        ):
+            install.run_sudo_wrapper(args)
+        return [call.args[0] for call in run.call_args_list], execv.call_args.args[1]
+
+    def test_nested_sudo_wrapper_reuses_cached_credentials(self) -> None:
+        validations, executed = self.run_wrapper(
+            ["-k", "pacman", "-S", "mujs"], "/unused", 0
+        )
+        self.assertEqual(validations, [["/usr/bin/sudo", "-n", "-v"]])
+        self.assertEqual(executed, ["/usr/bin/sudo", "pacman", "-S", "mujs"])
+
+    def test_nested_sudo_wrapper_keeps_other_calls_unchanged(self) -> None:
+        # Without a terminal, or for a bare -k that revokes the credentials.
+        for args, prompt_socket in ((["-k", "true"], None), (["-k"], "/unused")):
+            with self.subTest(args=args):
+                validations, executed = self.run_wrapper(args, prompt_socket)
+                self.assertEqual(validations, [])
+                self.assertEqual(executed, ["/usr/bin/sudo", *args])
+
+    def test_nested_sudo_prompt_suspends_spinner(self) -> None:
+        board = install.StatusBoard(enabled=True)
+        events: list[str] = []
+        with (
+            patch.object(board, "suspend", side_effect=lambda: events.append("suspend")),
+            patch.object(board, "resume", side_effect=lambda: events.append("resume")),
+            install.sudo_prompt_server(board) as prompt_socket,
+        ):
+            validations, executed = self.run_wrapper(
+                ["-k", "true"], prompt_socket, 1, 0
+            )
+        self.assertEqual(validations[-1], ["/usr/bin/sudo", "-v"])
+        self.assertEqual(executed, ["/usr/bin/sudo", "true"])
+        self.assertEqual(events, ["suspend", "resume"])
+
+    def test_noninteractive_run_has_no_prompt_socket(self) -> None:
+        board = install.StatusBoard(enabled=False)
+        result = subprocess.CompletedProcess(["makepkg"], 0, "", "")
+
+        with (
+            patch.object(install, "command", return_value=result) as command,
+            patch.object(sys.stdin, "isatty", return_value=False),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            install.Task(board, "LOCAL: example").run_exclusive(["makepkg"])
+
+        command_env = command.call_args.kwargs["extra_env"]
+        self.assertNotIn("INSTALL_PY_SUDO_PROMPT_SOCKET", command_env)
 
     def test_nested_sudo_wrapper_swallows_startup_notification(self) -> None:
         wrapper_env = {
