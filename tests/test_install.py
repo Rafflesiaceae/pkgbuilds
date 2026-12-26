@@ -832,6 +832,66 @@ class ForceInstallTest(unittest.TestCase):
             extra_env={"PKGDEST": str(directory)},
         )
 
+    def _process_cached_local(self, outdated: list[str]):
+        """Process a local package whose current archive already exists."""
+        directory = self.root / "example"
+        directory.mkdir()
+        (directory / "PKGBUILD").touch()
+        package = directory / "example-1-1-x86_64.pkg.tar.zst"
+        package.touch()
+
+        with (
+            patch.object(install, "PKGBUILD_ROOT", self.root),
+            patch.object(install, "makepkg_package_list", return_value=[package]),
+            patch.object(install, "find_built_package", return_value=package),
+            patch.object(install, "outdated_sonames", return_value=outdated),
+            patch.object(
+                self.task,
+                "run_exclusive",
+                return_value=subprocess.CompletedProcess([], 0),
+            ) as build,
+        ):
+            install.process_local("example", self.task, check_only=False)
+        self.assertTrue(self.task.ok)
+        return package, build
+
+    def test_local_rebuilds_cached_archive_after_soname_bump(self) -> None:
+        package, build = self._process_cached_local(["libfoo.so=3-64"])
+        build.assert_called_once()
+        self.assertEqual(self.task.queued_force, package)
+        self.assertIsNone(self.task.queued)
+
+    def test_local_reuses_cached_archive_with_current_sonames(self) -> None:
+        package, build = self._process_cached_local([])
+        build.assert_not_called()
+        self.assertEqual(self.task.queued, package)
+        self.assertIsNone(self.task.queued_force)
+
+    def test_outdated_sonames_ignores_installable_libraries(self) -> None:
+        # libold is gone everywhere, libnew only needs to be installed, and
+        # the plain dependency is left to pacman.
+        results = [
+            subprocess.CompletedProcess(
+                [],
+                0,
+                "pkgname = example\ndepend = plain\ndepend = libok.so=1-64\n"
+                "depend = libold.so=3-64\ndepend = libnew.so=2-64\n",
+                "",
+            ),
+            subprocess.CompletedProcess([], 127, "libold.so=3-64\nlibnew.so=2-64\n", ""),
+            subprocess.CompletedProcess(
+                [], 1, "", "error: target not found: libold.so=3-64\n"
+            ),
+        ]
+        with patch.object(self.task, "run", side_effect=results) as run:
+            outdated = install.outdated_sonames(Path("example.pkg.tar.zst"), self.task)
+
+        self.assertEqual(outdated, ["libold.so=3-64"])
+        self.assertEqual(
+            run.call_args_list[1].args[0],
+            ["pacman", "-T", "--", "libok.so=1-64", "libold.so=3-64", "libnew.so=2-64"],
+        )
+
     def test_local_continue_rebuilds_cached_archive_without_extracting(self) -> None:
         directory = self.root / "example"
         directory.mkdir()

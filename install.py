@@ -990,6 +990,49 @@ def aur_build_is_current(
     return True, ""
 
 
+def outdated_sonames(package: Path, task: Task) -> list[str]:
+    """Return the package's soname dependencies that nothing can satisfy anymore.
+
+    makepkg pins the library versions a package was linked against, e.g.
+    `libdisplay-info.so=3-64`. After a system upgrade bumps such a library, the
+    archive is uninstallable although its own version still matches PKGBUILD.
+    """
+    result = task.run(["bsdtar", "-xOf", package, ".PKGINFO"], parsed_output=True)
+    if result.returncode != 0:
+        # An unreadable archive is reported by the install step itself.
+        return []
+
+    sonames = [
+        value
+        for key, separator, value in (
+            line.partition(" = ") for line in result.stdout.splitlines()
+        )
+        if separator and key == "depend" and ".so=" in value
+    ]
+    if not sonames:
+        return []
+
+    # `pacman -T` prints the requirements no installed package satisfies.
+    missing = task.run(["pacman", "-T", "--", *sonames], parsed_output=True)
+    unsatisfied = missing.stdout.split()
+    if not unsatisfied:
+        return []
+
+    # A library that is merely not installed is pulled in by `pacman -U`, so
+    # only those unknown to the sync databases as well require a rebuild.
+    # Match the exact error to not mistake unrelated failures for a bump.
+    lookup = task.run(
+        ["pacman", "-Sp", "--print-format", "%n", "--", *unsatisfied],
+        parsed_output=True,
+    )
+    errors = set(lookup.stderr.splitlines())
+    return [
+        soname
+        for soname in unsatisfied
+        if f"error: target not found: {soname}" in errors
+    ]
+
+
 def process_ubuntu24(
     entry: str, task: Task, check_only: bool, force: bool = False
 ) -> None:
@@ -1106,11 +1149,19 @@ def process_local(
         return
 
     # Force and continue runs rebuild; local targets may resolve by provides.
-    if (
-        force
-        or continue_build
-        or find_built_package(entry, packages, accept_provides=True) is None
-    ):
+    rebuild = force or continue_build
+    cached = None
+    if not rebuild:
+        cached = find_built_package(entry, packages, accept_provides=True)
+    if cached is not None:
+        outdated = outdated_sonames(cached, task)
+        if outdated:
+            task.log(f"Rebuilding {entry}: {', '.join(outdated)} is gone.")
+            # The version is unchanged, so `pacman -U --needed` would skip the
+            # rebuilt archive if the broken one is still installed.
+            rebuild = True
+
+    if rebuild or cached is None:
         # -s (syncdeps) means makepkg may call `sudo pacman -S` for missing
         # build/check deps, so this must go through the shared lock.
         result = task.run_exclusive(
@@ -1127,7 +1178,7 @@ def process_local(
     task.queue(
         entry,
         packages,
-        force=force or continue_build,
+        force=rebuild,
         accept_provides=True,
     )
 
