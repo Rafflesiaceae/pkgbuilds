@@ -35,6 +35,10 @@ sha256sums=('b65fdea5cb43fd2cf2899ce785bacd9b08b8494faa801e3d1106fec4d537e71b'
            '628c37a2dbbc56e0ddbc1d01098ff600123e2cdf7779c02413294f40139bdb31')
 
 prepare() {
+  # Meson refuses build directories configured by another Meson version, so
+  # drop any leftover one. `makepkg --noextract` skips this and can still resume.
+  rm -rf build
+
   cd "${pkgname}"
   # makepkg resets tracked sources but leaves this patch-created file behind.
   rm -f DOCS/interface-changes/window-visible.txt
